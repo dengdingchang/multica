@@ -442,6 +442,7 @@ jobs:
 
   # Preserve the aggregate check names while validating intentional skips.
   frontend:
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'macos' && 'frontend (macOS-only scope)' || 'frontend' }}
     needs: [changes, frontend-build, frontend-test, frontend-views-test, frontend-quality, docs-test, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -734,6 +735,7 @@ jobs:
   # Preserve the existing required-check name while allowing tests, generated
   # SQL verification, and the vulnerability scan to run independently.
   backend:
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'macos' && 'backend (macOS-only scope)' || 'backend' }}
     needs: [changes, backend-tests, backend-agent-tests, backend-darwin-vet, sqlc-check, go-vulnerability-scan, macos-runtime, windows-execenv, script-checks, installer]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
