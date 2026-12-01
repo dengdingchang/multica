@@ -7,18 +7,32 @@ export const filters = JSON.parse(
   readFileSync(new URL("../.github/ci-paths.json", import.meta.url), "utf8"),
 );
 
-export function decideScopes(event, filtered) {
-  const full = event === "schedule" || event === "workflow_dispatch";
-  if (!full && event !== "push" && event !== "pull_request") {
+export function decideScopes(event, filtered, requestedScope = "full") {
+  const manual = event === "workflow_dispatch";
+  if (manual && requestedScope !== "full" && requestedScope !== "macos") {
+    throw new Error(`Unsupported manual CI scope: ${requestedScope}`);
+  }
+  const macosOnly = manual && requestedScope === "macos";
+  const full = event === "schedule" || (manual && !macosOnly);
+  if (!full && !macosOnly && event !== "push" && event !== "pull_request") {
     throw new Error(`Unsupported CI event: ${event}`);
   }
   const outputs = { full: String(full) };
   for (const scope of Object.keys(filters)) {
-    if (!full && filtered[scope] !== "true" && filtered[scope] !== "false") {
-      throw new Error(`Missing or invalid path-filter result: ${scope}`);
+    if (full) {
+      outputs[scope] = "true";
+    } else if (macosOnly) {
+      outputs[scope] = String(scope === "processtree");
+    } else {
+      if (filtered[scope] !== "true" && filtered[scope] !== "false") {
+        throw new Error(`Missing or invalid path-filter result: ${scope}`);
+      }
+      outputs[scope] = filtered[scope];
     }
-    outputs[scope] = full ? "true" : filtered[scope];
   }
+  // Native suites share a runner without widening path-filtered PR coverage.
+  outputs.macos_runtime = String(full || macosOnly);
+  outputs.macos = String(outputs.macos_runtime === "true" || outputs.processtree === "true");
   // Product builds already install dependencies and run the shared checks.
   // Only allocate a separate runner when quality is the sole frontend work.
   outputs.quality_only = String(outputs.quality === "true" && outputs.frontend === "false");
@@ -51,7 +65,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   try {
     switch (process.argv[2]) {
       case "decide": {
-        const outputs = decideScopes(process.env.EVENT_NAME, JSON.parse(process.env.FILTER_RESULTS));
+        const outputs = decideScopes(process.env.EVENT_NAME, JSON.parse(process.env.FILTER_RESULTS), process.env.CI_SCOPE || "full");
         appendFileSync(process.env.GITHUB_OUTPUT,
           Object.entries(outputs).map(([key, value]) => `${key}=${value}\n`).join(""));
         break;

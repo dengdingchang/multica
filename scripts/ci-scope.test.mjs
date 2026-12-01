@@ -96,6 +96,8 @@ for (const [name, files, selected] of [
       assert.deepEqual(Object.keys(filters).filter((scope) => outputs[scope] === "true").sort(),
         [...selected].sort());
       assert.equal(outputs.quality_only, String(selected.includes("quality") && !selected.includes("frontend")));
+      assert.equal(outputs.macos_runtime, "false", "path-filtered runs do not add runtime stress tests");
+      assert.equal(outputs.macos, String(selected.includes("processtree")));
     }
   });
 }
@@ -105,6 +107,29 @@ test("scheduled and manual runs select every scope without a path-filter result"
     const { quality_only, ...scopes } = decideScopes(event, {});
     assert.ok(Object.values(scopes).every((value) => value === "true"));
     assert.equal(quality_only, "false", "the full frontend build owns quality checks");
+  }
+});
+
+test("manual macOS validation selects both native suites without unrelated runners", () => {
+  const outputs = decideScopes("workflow_dispatch", {}, "macos");
+  assert.equal(outputs.full, "false");
+  assert.equal(outputs.macos, "true");
+  assert.equal(outputs.macos_runtime, "true");
+  assert.equal(outputs.quality_only, "false");
+  assert.deepEqual(Object.keys(filters).filter((scope) => outputs[scope] === "true"), ["processtree"]);
+  assert.ok(Object.values(outputs).every((value) => value === "true" || value === "false"));
+  assert.deepEqual(decideScopes("workflow_dispatch", {}, "full"), decideScopes("workflow_dispatch", {}));
+});
+
+test("only manual runs accept a narrower scope and invalid manual scopes fail closed", () => {
+  for (const event of ["schedule", "push", "pull_request"]) {
+    const filtered = event === "schedule" ? {} : filterFiles(["README.md"]);
+    for (const requested of ["macos", "unknown"]) {
+      assert.deepEqual(decideScopes(event, filtered, requested), decideScopes(event, filtered));
+    }
+  }
+  for (const requested of ["", "unknown", true, null]) {
+    assert.throws(() => decideScopes("workflow_dispatch", {}, requested), /scope/i);
   }
 });
 
@@ -161,6 +186,7 @@ for (const gate of ["frontend", "backend"]) {
     for (const event of ["schedule", "workflow_dispatch"]) {
       checkGate(productionNeeds(gate, decideScopes(event, {})), mapping);
     }
+    checkGate(productionNeeds(gate, decideScopes("workflow_dispatch", {}, "macos")), mapping);
   });
 
   test(`production ${gate} gate rejects unsuccessful or missing selected jobs`, () => {
@@ -206,6 +232,64 @@ for (const gate of ["frontend", "backend"]) {
     assert.throws(() => checkGate(extra, mapping), /Unchecked dependency/);
   });
 }
+
+test("manual macOS validation keeps cancelled and abandoned native checks behind the backend gate", () => {
+  const outputs = decideScopes("workflow_dispatch", {}, "macos");
+  const mapping = productionMapping("backend");
+  const selected = Object.entries(productionNeeds("backend", outputs))
+    .filter(([job, value]) => job !== "changes" && value.result === "success")
+    .map(([job]) => job);
+  assert.equal(selected.length, 1, "native suites share one selected backend runner");
+  for (const result of ["cancelled", "abandoned", "failure", "skipped", undefined]) {
+    const needs = productionNeeds("backend", outputs);
+    needs[selected[0]].result = result;
+    assert.throws(() => checkGate(needs, mapping), new RegExp(selected[0]));
+  }
+});
+
+test("native suite wiring shares one runner while preserving path selection and independent failure coverage", () => {
+  const owners = Object.entries(jobs).filter(([, source]) => /^    runs-on: macos-/m.test(source));
+  assert.equal(owners.length, 1, "native suites allocate one macOS runner; the installer keeps its own matrix");
+  const [owner, source] = owners[0];
+  assert.equal(productionMapping("backend")[owner], "macos");
+  const steps = source.split(/^      - /m).slice(1).filter((step) => /^        run:/m.test(step));
+  const scopedSteps = steps.map((step) => ({
+    source: step,
+    scope: field(step, /^        if: \$\{\{ (?:!cancelled\(\) && )?needs\.changes\.outputs\.(\w+) == 'true' \}\}$/m),
+    afterFailure: /^        if: \$\{\{ !cancelled\(\) && /m.test(step),
+  }));
+  for (const { scope } of scopedSteps) {
+    assert.ok(jobs.changes.includes(`      ${scope}: \${{ steps.decide.outputs.${scope} }}`));
+  }
+  const processSteps = scopedSteps.filter(({ source }) => /go test .*\.\/internal\/daemon\/processtree\//.test(source));
+  assert.equal(processSteps.length, 1, "the process-tree suite executes exactly once");
+  assert.equal(processSteps[0].scope, "processtree");
+  assert.equal(processSteps[0].afterFailure, true, "a runtime failure must not suppress process-tree coverage");
+  const runtimeSteps = scopedSteps.filter((step) => !processSteps.includes(step));
+  assert.ok(runtimeSteps.length > 0);
+  assert.ok(runtimeSteps.every(({ scope }) => scope === "macos_runtime"));
+  const runtimeSource = runtimeSteps.map(({ source }) => source).join("\n");
+  for (const suite of ["TestCursorBackground", "Watchdog", "Lifecycle/finish", "CGO_ENABLED=0", "TestPiCleanup", "./internal/daemon/localenv", "Autostart|LaunchAgent"]) {
+    assert.ok(runtimeSource.includes(suite), `native runtime coverage is missing: ${suite}`);
+  }
+  const piStep = runtimeSteps.find(({ source }) => source.includes("TestPiCleanup"));
+  assert.equal(piStep.afterFailure, true, "independent Pi checks survive a Cursor failure");
+  const outputs = decideScopes("pull_request", filterFiles(["server/internal/daemon/processtree/controller_unix.go"]));
+  assert.deepEqual(scopedSteps.filter(({ scope }) => outputs[scope] === "true"), processSteps);
+  const manual = decideScopes("workflow_dispatch", {}, "macos");
+  assert.equal(scopedSteps.filter(({ scope }) => manual[scope] === "true").length, scopedSteps.length);
+});
+
+test("the workflow exposes full and macOS manual scopes and forwards the selected input", () => {
+  const dispatch = field(workflow, /^  workflow_dispatch:\n((?:    .*\n|\n)+)/m);
+  assert.match(dispatch, /^      scope:$/m);
+  assert.match(dispatch, /^        type: choice$/m);
+  assert.match(dispatch, /^        default: full$/m);
+  const options = field(dispatch, /^        options:\n((?:          - .+\n)+)/m)
+    .trim().split("\n").map((line) => line.trim().slice(2));
+  assert.deepEqual(options.sort(), ["full", "macos"]);
+  assert.match(jobs.changes, /^          CI_SCOPE: \$\{\{ inputs\.scope \}\}$/m);
+});
 
 // The gates trust job results, and continue-on-error reports a failed step as
 // a success, so a gate cannot see a failure behind it.
@@ -271,6 +355,31 @@ test("the CLI writes real Actions outputs and exits nonzero on a failed gate", (
   });
   assert.equal(gate.status, 1);
   assert.match(gate.stderr, /backend-tests/);
+});
+
+test("the CLI honors a manual macOS scope, defaults an empty input, and rejects an invalid input", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ci-manual-scope-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("./ci-scope.mjs", import.meta.url));
+  for (const [index, scope] of ["macos", "full", "", "unknown"].entries()) {
+    const output = join(dir, `output-${index}`);
+    const run = spawnSync(process.execPath, [script, "decide"], {
+      env: { ...process.env, EVENT_NAME: "workflow_dispatch", FILTER_RESULTS: "{}", CI_SCOPE: scope, GITHUB_OUTPUT: output },
+      encoding: "utf8",
+    });
+    if (scope === "unknown") {
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /scope/i);
+      assert.equal(statSync(output, { throwIfNoEntry: false }), undefined, "invalid selection publishes no partial outputs");
+    } else {
+      assert.equal(run.status, 0, run.stderr);
+      const values = Object.fromEntries(readFileSync(output, "utf8").trim().split("\n").map((line) => line.split("=")));
+      assert.deepEqual(values, decideScopes("workflow_dispatch", {}, scope || "full"));
+      assert.equal(values.macos, "true");
+      assert.equal(values.macos_runtime, "true");
+      assert.equal(values.backend, scope === "macos" ? "false" : "true");
+    }
+  }
 });
 
 // A Go test that reads a repository file outside server/ only runs on a PR
